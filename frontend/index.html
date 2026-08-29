@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>Bảng Vẽ Trực Tuyến - Đầy Đủ Tính Năng</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+        
+        #toolbar { 
+            background: #1e272e; color: #fff; padding: 8px 16px; 
+            display: flex; gap: 12px; align-items: center; z-index: 10;
+        }
+        .btn {
+            background: #485460; color: white; border: none; padding: 6px 12px; 
+            border-radius: 4px; cursor: pointer; font-size: 13px; transition: 0.2s;
+        }
+        .btn:hover { background: #808e9b; }
+        .btn.active { background: #00d2d3; color: #1e272e; font-weight: bold; }
+        .btn-danger { background: #ff5e57; }
+        .btn-danger:hover { background: #ff3f34; }
+
+        #canvas-container { flex: 1; background: #d2d7de; position: relative; }
+        canvas { background: #ffffff; display: block; }
+        
+        .status { margin-left: auto; font-size: 13px; color: #0be881; }
+
+        /* Modal Vote Xóa Tất Cả */
+        #voteModal {
+            display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+            background: rgba(0, 0, 0, 0.6); z-index: 100;
+            justify-content: center; align-items: center;
+        }
+        .modal-content {
+            background: white; padding: 24px; border-radius: 8px; width: 360px;
+            text-align: center; box-shadow: 0 10px 25px rgba(0,0,0,0.3);
+        }
+        .vote-actions { display: flex; gap: 10px; margin-top: 20px; justify-content: center; }
+        .countdown { font-size: 24px; font-weight: bold; color: #ff3f34; margin: 10px 0; }
+        
+        #toast {
+            position: fixed; bottom: 20px; right: 20px; background: #2f3542; color: white;
+            padding: 10px 18px; border-radius: 6px; display: none; z-index: 200; box-shadow: 0 4px 10px rgba(0,0,0,0.2);
+        }
+    </style>
+</head>
+<body>
+    <div id="toolbar">
+        <button id="drawBtn" class="btn active">✏️ Vẽ</button>
+        <button id="eraseBtn" class="btn">🧽 Tẩy (Chạm để xóa nét)</button>
+        <button id="undoBtn" class="btn">↩️ Lùi lại (Rollback)</button>
+        
+        <label style="display:flex;align-items:center;gap:4px;font-size:13px;">
+            Màu: <input type="color" id="colorPicker" value="#2f3542">
+        </label>
+        <label style="display:flex;align-items:center;gap:4px;font-size:13px;">
+            Nét: <input type="range" id="widthPicker" min="1" max="25" value="4">
+        </label>
+
+        <button id="clearAllBtn" class="btn btn-danger">🗑️ Xóa tất cả (Vote)</button>
+        <span class="status" id="statusText">Đang kết nối...</span>
+    </div>
+
+    <div id="canvas-container">
+        <canvas id="paintCanvas"></canvas>
+    </div>
+
+    <!-- Modal Vote -->
+    <div id="voteModal">
+        <div class="modal-content">
+            <h3 style="margin-top:0">Yêu cầu Xóa Tất Cả</h3>
+            <p><b id="voteInitiator">User</b> muốn xóa toàn bộ bảng vẽ của phòng!</p>
+            <div class="countdown" id="voteTimer">30</div>
+            <p style="font-size:12px;color:#777;">Hệ thống sẽ xóa nếu số phiếu Đồng ý nhiều hơn.</p>
+            <div class="vote-actions">
+                <button id="btnVoteYes" class="btn" style="background:#0be881;color:#1e272e;font-weight:bold;">Đồng ý</button>
+                <button id="btnVoteNo" class="btn" style="background:#ff5e57;color:white;font-weight:bold;">Từ chối</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="toast"></div>
+
+    <script>
+        const canvas = document.getElementById("paintCanvas");
+        const ctx = canvas.getContext("2d");
+        const drawBtn = document.getElementById("drawBtn");
+        const eraseBtn = document.getElementById("eraseBtn");
+        const undoBtn = document.getElementById("undoBtn");
+        const clearAllBtn = document.getElementById("clearAllBtn");
+        const colorPicker = document.getElementById("colorPicker");
+        const widthPicker = document.getElementById("widthPicker");
+        const statusText = document.getElementById("statusText");
+        const voteModal = document.getElementById("voteModal");
+        const voteTimer = document.getElementById("voteTimer");
+        const voteInitiator = document.getElementById("voteInitiator");
+        const toast = document.getElementById("toast");
+
+        function showToast(msg) {
+            toast.innerText = msg;
+            toast.style.display = "block";
+            setTimeout(() => { toast.style.display = "none"; }, 3500);
+        }
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight - document.getElementById("toolbar").offsetHeight;
+            redrawAll();
+        }
+        window.addEventListener("resize", resizeCanvas);
+
+        // State client
+        const roomId = "demo-room";
+        const userId = "user_" + Math.floor(1000 + Math.random() * 9000);
+        let currentMode = "draw"; // 'draw' hoặc 'erase'
+        let isInteracting = false;
+        let currentPoints = [];
+        let strokes = []; // Danh sách toàn bộ nét vẽ hiện tại trên phòng
+        let voteInterval = null;
+
+        // WebSocket
+        const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsUrl = `${protocol}//${window.location.host}/ws/${roomId}/${userId}`;
+        const socket = new WebSocket(wsUrl);
+
+        socket.onopen = () => { statusText.innerText = `ID: ${userId}`; };
+        socket.onclose = () => { statusText.innerText = "Mất kết nối!"; statusText.style.color = "#ff3f34"; };
+
+        socket.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+            
+            if (data.type === "sync_all") {
+                strokes = data.strokes || [];
+                redrawAll();
+            } else if (data.type === "stroke_completed") {
+                strokes.push(data);
+                drawSingleStroke(data);
+            } else if (data.type === "drawing_point") {
+                renderSegment(data.from, data.to, data.color, data.width);
+            } else if (data.type === "stroke_deleted") {
+                strokes = strokes.filter(s => s.stroke_id !== data.stroke_id);
+                redrawAll();
+            } else if (data.type === "vote_started") {
+                // Hiển thị modal vote cho các thành viên chưa vote
+                if (data.initiator !== userId) {
+                    openVoteModal(data.initiator, data.duration);
+                } else {
+                    showToast("Đã khởi tạo yêu cầu vote xóa tất cả (30s)...");
+                }
+            } else if (data.type === "vote_result") {
+                showToast(data.message);
+            } else if (data.type === "user_status" && data.action === "left_and_purged") {
+                showToast(`User ${data.user_id} đã thoát. Dữ liệu của họ đã được gỡ bỏ.`);
+            }
+        };
+
+        // Render Functions
+        function redrawAll() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            strokes.forEach(drawSingleStroke);
+        }
+
+        function drawSingleStroke(stroke) {
+            if (!stroke.points || stroke.points.length < 2) return;
+            ctx.strokeStyle = stroke.color;
+            ctx.lineWidth = stroke.width;
+            ctx.lineCap = "round";
+            ctx.lineJoin = "round";
+            ctx.beginPath();
+            ctx.moveTo(stroke.points[0].x, stroke.points[0].y);
+            for (let i = 1; i < stroke.points.length; i++) {
+                ctx.lineTo(stroke.points[i].x, stroke.points[i].y);
+            }
+            ctx.stroke();
+        }
+
+        function renderSegment(from, to, color, width) {
+            ctx.strokeStyle = color;
+            ctx.lineWidth = width;
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(from.x, from.y);
+            ctx.lineTo(to.x, to.y);
+            ctx.stroke();
+        }
+
+        // Toán hình học: Tính khoảng cách từ điểm P đến đoạn thẳng AB
+        function distToSegment(p, v, w) {
+            const l2 = (v.x - w.x)**2 + (v.y - w.y)**2;
+            if (l2 === 0) return Math.hypot(p.x - v.x, p.y - v.y);
+            let t = ((p.x - v.x) * (w.x - v.x) + (p.y - v.y) * (w.y - v.y)) / l2;
+            t = Math.max(0, Math.min(1, t));
+            return Math.hypot(p.x - (v.x + t * (w.x - v.x)), p.y - (v.y + t * (w.y - v.y)));
+        }
+
+        function checkAndEraseStrokeAt(point) {
+            const eraseRadius = 10;
+            // Chỉ duyệt các nét thuộc chính user này
+            for (let s of strokes) {
+                if (s.user_id === userId && s.points) {
+                    for (let i = 0; i < s.points.length - 1; i++) {
+                        const dist = distToSegment(point, s.points[i], s.points[i+1]);
+                        if (dist <= eraseRadius + (s.width / 2)) {
+                            // Chạm trúng nét vẽ của mình -> Xóa toàn bộ nét này
+                            socket.send(JSON.stringify({
+                                type: "delete_stroke",
+                                stroke_id: s.stroke_id
+                            }));
+                            return; // Thoát sớm để tránh gọi nhiều lần
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sự kiện Canvas Mouse / Touch
+        canvas.addEventListener("mousedown", (e) => {
+            isInteracting = true;
+            const pt = { x: e.offsetX, y: e.offsetY };
+            if (currentMode === "draw") {
+                currentPoints = [pt];
+            } else if (currentMode === "erase") {
+                checkAndEraseStrokeAt(pt);
+            }
+        });
+
+        canvas.addEventListener("mousemove", (e) => {
+            if (!isInteracting) return;
+            const pt = { x: e.offsetX, y: e.offsetY };
+
+            if (currentMode === "draw") {
+                const prevPt = currentPoints[currentPoints.length - 1];
+                renderSegment(prevPt, pt, colorPicker.value, widthPicker.value);
+                currentPoints.push(pt);
+
+                socket.send(JSON.stringify({
+                    type: "drawing_point",
+                    from: prevPt,
+                    to: pt,
+                    color: colorPicker.value,
+                    width: widthPicker.value
+                }));
+            } else if (currentMode === "erase") {
+                checkAndEraseStrokeAt(pt);
+            }
+        });
+
+        window.addEventListener("mouseup", () => {
+            if (!isInteracting) return;
+            isInteracting = false;
+
+            if (currentMode === "draw" && currentPoints.length > 1) {
+                const newStroke = {
+                    type: "stroke_completed",
+                    stroke_id: "strk_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6),
+                    room_id: roomId,
+                    user_id: userId,
+                    color: colorPicker.value,
+                    width: parseInt(widthPicker.value),
+                    points: currentPoints
+                };
+                strokes.push(newStroke);
+                socket.send(JSON.stringify(newStroke));
+            }
+            currentPoints = [];
+        });
+
+        // Chuyển đổi công cụ Toolbar
+        drawBtn.addEventListener("click", () => {
+            currentMode = "draw";
+            drawBtn.classList.add("active");
+            eraseBtn.classList.remove("active");
+            canvas.style.cursor = "crosshair";
+        });
+
+        eraseBtn.addEventListener("click", () => {
+            currentMode = "erase";
+            eraseBtn.classList.add("active");
+            drawBtn.classList.remove("active");
+            canvas.style.cursor = "pointer";
+        });
+
+        // Chức năng Rollback (Undo nét gần nhất của mình)
+        undoBtn.addEventListener("click", () => {
+            // Tìm nét cuối cùng mà chính mình vẽ
+            const myStrokes = strokes.filter(s => s.user_id === userId);
+            if (myStrokes.length > 0) {
+                const lastStroke = myStrokes[myStrokes.length - 1];
+                socket.send(JSON.stringify({
+                    type: "delete_stroke",
+                    stroke_id: lastStroke.stroke_id
+                }));
+            } else {
+                showToast("Bạn chưa có nét vẽ nào để lùi lại!");
+            }
+        });
+
+        // Xóa tất cả có Biểu quyết (Vote)
+        clearAllBtn.addEventListener("click", () => {
+            socket.send(JSON.stringify({ type: "start_clear_vote" }));
+        });
+
+        function openVoteModal(initiator, duration) {
+            voteInitiator.innerText = initiator;
+            voteTimer.innerText = duration;
+            voteModal.style.display = "flex";
+
+            let timeLeft = duration;
+            if (voteInterval) clearInterval(voteInterval);
+            voteInterval = setInterval(() => {
+                timeLeft--;
+                voteTimer.innerText = timeLeft;
+                if (timeLeft <= 0) {
+                    clearInterval(voteInterval);
+                    voteModal.style.display = "none";
+                }
+            }, 1000);
+        }
+
+        document.getElementById("btnVoteYes").addEventListener("click", () => {
+            socket.send(JSON.stringify({ type: "submit_vote", choice: "yes" }));
+            voteModal.style.display = "none";
+            clearInterval(voteInterval);
+            showToast("Bạn đã bỏ phiếu: ĐỒNG Ý. Đang đợi hết 30s...");
+        });
+
+        document.getElementById("btnVoteNo").addEventListener("click", () => {
+            socket.send(JSON.stringify({ type: "submit_vote", choice: "no" }));
+            voteModal.style.display = "none";
+            clearInterval(voteInterval);
+            showToast("Bạn đã bỏ phiếu: TỪ CHỐI. Đang đợi hết 30s...");
+        });
+
+        // Khởi tạo ban đầu
+        resizeCanvas();
+    </script>
+</body>
+</html>
